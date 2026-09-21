@@ -28,9 +28,10 @@ STATE_FILE = Path(user_config_dir(APP_NAME, APP_NAME)) / "state.json"
 TRADING_DAYS_PER_YEAR = 252
 ROLLING_WINDOW = 30
 MAX_AUTO_PEERS = 10
+FUND_PEER_CANDIDATE_COUNT = 100
 MAJOR_US_EQUITY_EXCHANGES = {"NCM", "NGM", "NMS", "NYQ", "ASE", "BTS"}
 DEFAULT_STATE = {
-    "tickers_input": "^dji, ^rut, ^ixic, \nvtsax, fcntx, ponax, \nORCL, MSFT,",
+    "tickers_input": "^dji, ^GSPC, ^rut, ^ixic, \nvtsax, fcntx, ponax, \nORCL, MSFT,",
     "market_input": "^GSPC",
     "selected_period": "5 Years",
     "show_beta": True,
@@ -423,6 +424,10 @@ def _normalize_provider_name(value):
     normalized = " ".join(normalized.split())
 
     alias_map = {
+        "CAPITAL": "AMERICAN FUNDS",
+        "CAPITAL GROUP": "AMERICAN FUNDS",
+        "CAPITAL RESEARCH": "AMERICAN FUNDS",
+        "CAPITAL RESEARCH MANAGEMENT": "AMERICAN FUNDS",
         "AMERICAN FUNDS DISTRIBUTOR": "AMERICAN FUNDS",
         "AMERICAN FUNDS INC": "AMERICAN FUNDS",
         "AMERICAN FUNDS CORPORATION": "AMERICAN FUNDS",
@@ -482,6 +487,7 @@ def _infer_provider_from_fund_name(name):
     known_provider_markers = (
         ("STRATEGIC ADVISERS FIDELITY", "FIDELITY"),
         ("AMERICAN FUNDS", "AMERICAN FUNDS"),
+        ("CAPITAL GROUP", "AMERICAN FUNDS"),
         ("T ROWE PRICE", "T ROWE PRICE"),
         ("T. ROWE PRICE", "T ROWE PRICE"),
         ("DODGE & COX", "DODGE & COX"),
@@ -886,7 +892,7 @@ def _append_ranked_peers(
     selected_tickers,
     used_providers,
     used_strategies,
-    used_strategy_assets,
+    used_provider_assets,
     peer_limit,
     *,
     allow_used_provider,
@@ -907,11 +913,10 @@ def _append_ranked_peers(
             provider,
             strategy_key,
         ) if provider != "UNKNOWN" and strategy_key else None
-        strategy_asset_signature = (
+        provider_asset_signature = (
             provider,
-            strategy_key,
             candidate["Assets"],
-        ) if provider != "UNKNOWN" and strategy_key else None
+        ) if provider != "UNKNOWN" and candidate["Assets"] is not None else None
 
         if not allow_used_provider and provider != "UNKNOWN" and provider in used_providers:
             continue
@@ -919,7 +924,7 @@ def _append_ranked_peers(
             continue
         if not allow_used_strategy and provider_strategy_signature and provider_strategy_signature in used_strategies:
             continue
-        if strategy_asset_signature and strategy_asset_signature in used_strategy_assets:
+        if provider_asset_signature and provider_asset_signature in used_provider_assets:
             continue
 
         selected_peers.append(candidate)
@@ -928,8 +933,8 @@ def _append_ranked_peers(
             used_providers.add(provider)
         if provider_strategy_signature is not None:
             used_strategies.add(provider_strategy_signature)
-        if strategy_asset_signature is not None:
-            used_strategy_assets.add(strategy_asset_signature)
+        if provider_asset_signature is not None:
+            used_provider_assets.add(provider_asset_signature)
         added_count += 1
 
     return added_count
@@ -1232,7 +1237,7 @@ def _discover_peer_funds_cached(
     if query_class is None or not hasattr(yf, "screen"):
         return [], "This yfinance version does not expose fund screening.", None
 
-    request_size = min(max(peer_limit * 12, 25), 100)
+    request_size = FUND_PEER_CANDIDATE_COUNT
     try:
         response = _screen_fund_peers(query_class, category, exchange, request_size)
     except Exception as exc:
@@ -1260,13 +1265,14 @@ def _discover_peer_funds_cached(
             or quote.get("displayName")
             or symbol
         )
-        quote_category = _first_present(quote, ("categoryName", "category"))
+        quote_category = _first_present(quote, ("categoryName", "category")) or category
         inferred_provider = _infer_provider_from_fund_name(display_name)
-        if (not family and not inferred_provider) or not quote_category:
+        if not family and not inferred_provider:
             metadata = fetch_security_metadata(symbol)
             family = metadata["family"] or family
             quote_category = metadata["category"] or quote_category
             display_name = metadata["name"] or display_name
+            inferred_provider = _infer_provider_from_fund_name(display_name)
 
         provider = _normalize_provider_name(family) or inferred_provider
         assets = _coerce_assets(
@@ -1312,7 +1318,7 @@ def _discover_peer_funds_cached(
     used_strategies = {source_strategy_key} if source_strategy_key else set()
     selected_tickers = set()
     source_provider = _normalize_provider_name(source_family)
-    used_strategy_assets = set()
+    used_provider_assets = set()
 
     phase_counts = []
     phase_counts.append(
@@ -1322,7 +1328,7 @@ def _discover_peer_funds_cached(
             selected_tickers,
             used_providers,
             used_strategies,
-            used_strategy_assets,
+            used_provider_assets,
             peer_limit,
             allow_used_provider=False,
             allow_source_provider=False,
@@ -1337,7 +1343,7 @@ def _discover_peer_funds_cached(
             selected_tickers,
             used_providers,
             used_strategies,
-            used_strategy_assets,
+            used_provider_assets,
             peer_limit,
             allow_used_provider=True,
             allow_source_provider=False,
@@ -1352,7 +1358,7 @@ def _discover_peer_funds_cached(
             selected_tickers,
             used_providers,
             used_strategies,
-            used_strategy_assets,
+            used_provider_assets,
             peer_limit,
             allow_used_provider=True,
             allow_source_provider=True,
