@@ -17,6 +17,7 @@ This app lets you:
 - **Auto peers**: discover related securities for ETFs, mutual funds, and stocks.
 - **Shared ticker caching**: downloaded ticker metadata and adjusted-close price history are stored in a centralized SQLite cache and reused across users.
 - **Snapshot caching**: data snapshots are also saved with each configuration for fast dashboard restores.
+- **Database administration**: authorized administrators can add and remove users, reset passwords, and copy a saved configuration to multiple users.
 
 ## Quick start
 
@@ -47,7 +48,7 @@ This app lets you:
    - a baseline index for risk metrics
    - a peer source ticker for related-security discovery
    - manual peer overrides and peer count
-   - the analysis period, including `Max` for all available Yahoo Finance history, beta/sharpe options, and risk-free rate
+   - the analysis period, including `Max` for all available Yahoo Finance history, 5, 3, 2, and 1 year periods, beta/sharpe options, and risk-free rate
 2. Save your current configuration using a memorable name.
 3. Sign in or register in the sidebar to keep your personal configurations.
 4. When signed in, the app restores your last used saved configuration automatically.
@@ -60,6 +61,19 @@ The app stores user data in your platform-specific config directory. On Linux, t
 - `~/.config/pgStocks/pgStocks_ticker_cache.db` for shared ticker metadata and price history
 
 The ticker cache is shared by all users of the local app. It keeps the longest history it has seen for each ticker, backfills older missing ranges when a user asks for a longer period, and appends newer dates as needed so Yahoo Finance is only called for missing or refreshed market data.
+
+## Database administration
+
+Set `PGSTOCKS_ADMIN_PASSWORD` in the environment used to start Streamlit, or add an `admin_password` value to Streamlit secrets. The **Database administration** panel in the sidebar will then allow you to add and drop accounts, reset passwords, and copy a user's saved configuration to one or more other users. It also lists the guest's local configurations as a copy source, including the current guest settings. Existing destination configurations are preserved unless you select the overwrite option.
+
+```toml
+# .streamlit/secrets.toml
+admin_password = "choose-a-strong-password"
+```
+
+The panel displays the active users database path. User passwords are stored as salted PBKDF2 hashes; existing accounts are upgraded to the salted format when they next sign in.
+
+Ticker metadata refreshes at most daily when available, and price history is checked once per market session. New tickers and older requested ranges use a full-history download so the shared cache stays comprehensive. Repeated requests for the same missing range are cached temporarily, and peer screening reuses a ranked candidate list for one hour; moving the peer-count slider therefore extends the same ordered list without screening again.
 
 ## Notes
 

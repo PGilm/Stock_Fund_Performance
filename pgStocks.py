@@ -1,9 +1,12 @@
 import datetime
 import hashlib
+import hmac
 import json
 import math
+import os
 from pathlib import Path
 import re
+import secrets
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -16,7 +19,6 @@ from ticker_cache import (
     fetch_history_with_cache,
     initialize_ticker_cache_database,
     load_ticker_cache_entry,
-    refresh_ticker_history,
     refresh_ticker_metadata,
 )
 
@@ -29,6 +31,8 @@ TRADING_DAYS_PER_YEAR = 252
 ROLLING_WINDOW = 30
 MAX_AUTO_PEERS = 10
 FUND_PEER_CANDIDATE_COUNT = 100
+METADATA_REFRESH_INTERVAL = datetime.timedelta(hours=24)
+METADATA_ERROR_RETRY_INTERVAL = datetime.timedelta(hours=1)
 MAJOR_US_EQUITY_EXCHANGES = {"NCM", "NGM", "NMS", "NYQ", "ASE", "BTS"}
 DEFAULT_STATE = {
     "tickers_input": "^dji, ^GSPC, ^rut, ^ixic, \nvtsax, fcntx, ponax, \nORCL, MSFT,",
@@ -44,9 +48,10 @@ DEFAULT_STATE = {
     "peer_count": 5,
 }
 
-AUTH_SALT = b"pgStocks_auth_salt"
 DB_FILE = Path(user_config_dir(APP_NAME, APP_NAME)) / "pgStocks_users.db"
 DATABASE = SqliteDatabase(DB_FILE, pragmas={"foreign_keys": 1})
+GUEST_ADMIN_SOURCE = "__guest_local_settings__"
+GUEST_CURRENT_CONFIG = "__current_guest_settings__"
 
 
 def _utc_now():
@@ -87,12 +92,38 @@ class UserConfiguration(BaseModel):
 def _hash_password(password):
     if password is None:
         return None
-    return hashlib.pbkdf2_hmac(
+    salt = secrets.token_bytes(16)
+    iterations = 250_000
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password, stored_hash):
+    if not password or not stored_hash:
+        return False, False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            algorithm, iterations, salt_hex, expected_hex = stored_hash.split("$", 3)
+            if algorithm != "pbkdf2_sha256":
+                return False, False
+            actual = hashlib.pbkdf2_hmac(
+                "sha256",
+                password.encode("utf-8"),
+                bytes.fromhex(salt_hex),
+                int(iterations),
+            ).hex()
+        except (TypeError, ValueError):
+            return False, False
+        return hmac.compare_digest(actual, expected_hex), False
+
+    # Accept the original fixed-salt format once, then upgrade it after login.
+    legacy_digest = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
-        AUTH_SALT,
+        b"pgStocks_auth_salt",
         100_000,
     ).hex()
+    return hmac.compare_digest(legacy_digest, stored_hash), True
 
 
 def _ensure_user_database():
@@ -122,7 +153,13 @@ def _authenticate_user(username, password):
     if not username or not password:
         return None
     user = User.get_or_none(User.username == str(username).strip())
-    if user and user.password_hash == _hash_password(password):
+    if user:
+        password_matches, legacy_hash = _verify_password(password, user.password_hash)
+    else:
+        password_matches, legacy_hash = False, False
+    if user and password_matches:
+        if legacy_hash:
+            user.password_hash = _hash_password(password)
         user.last_login = _utc_now()
         user.save()
         return user
@@ -164,6 +201,132 @@ def _delete_user(username):
         return False
     user.delete_instance(recursive=True, delete_nullable=True)
     return True
+
+
+def _set_user_password(username, password):
+    if not password:
+        return False
+    user = User.get_or_none(User.username == str(username or "").strip())
+    if not user:
+        return False
+    user.password_hash = _hash_password(password)
+    user.save()
+    return True
+
+
+def _guest_configurations_for_admin():
+    guest_store = load_state_store()
+    configurations = dict(guest_store.get("saved_configurations") or {})
+    configurations[GUEST_CURRENT_CONFIG] = {
+        "name": "Current guest settings",
+        "state": guest_store.get("current_state", DEFAULT_STATE.copy()),
+        "data_cache": None,
+    }
+    return configurations
+
+
+def _copy_configuration_to_users(
+    source_username,
+    source_config_name,
+    destination_usernames,
+    *,
+    destination_config_name=None,
+    overwrite=False,
+):
+    if source_username == GUEST_ADMIN_SOURCE:
+        source_config = _guest_configurations_for_admin().get(source_config_name)
+        if not source_config:
+            return False, "Guest source configuration was not found."
+        source_config_state = _json_dumps(source_config.get("state", {}))
+        source_config_cache = (
+            _json_dumps(source_config.get("data_cache"))
+            if source_config.get("data_cache")
+            else None
+        )
+        source_config_display_name = source_config.get("name") or source_config_name
+    else:
+        source_user = User.get_or_none(
+            User.username == str(source_username or "").strip()
+        )
+        if not source_user:
+            return False, "Source user was not found."
+        source_config = UserConfiguration.get_or_none(
+            (UserConfiguration.user == source_user)
+            & (UserConfiguration.name == str(source_config_name or "").strip())
+        )
+        if not source_config:
+            return False, "Source configuration was not found."
+        source_config_state = source_config.state
+        source_config_cache = source_config.data_cache
+        source_config_display_name = source_config.name
+
+    destination_name = str(
+        destination_config_name or source_config_display_name
+    ).strip()
+    destination_names = list(dict.fromkeys(
+        str(username).strip()
+        for username in (destination_usernames or [])
+        if str(username).strip()
+    ))
+    if not destination_name or not destination_names:
+        return False, "Choose a destination name and at least one destination user."
+
+    destinations = list(User.select().where(User.username.in_(destination_names)))
+    if len(destinations) != len(destination_names):
+        return False, "One or more destination users no longer exist."
+
+    existing_destinations = [
+        user.username
+        for user in destinations
+        if UserConfiguration.get_or_none(
+            (UserConfiguration.user == user)
+            & (UserConfiguration.name == destination_name)
+        )
+    ]
+    if existing_destinations and not overwrite:
+        return False, (
+            "That configuration already exists for: "
+            f"{', '.join(existing_destinations)}. Enable overwrite to replace it."
+        )
+
+    now = _utc_now()
+    with DATABASE.atomic():
+        for user in destinations:
+            target = UserConfiguration.get_or_none(
+                (UserConfiguration.user == user)
+                & (UserConfiguration.name == destination_name)
+            )
+            if target:
+                target.state = source_config_state
+                target.data_cache = source_config_cache
+                target.updated_at = now
+                target.save()
+            else:
+                UserConfiguration.create(
+                    user=user,
+                    name=destination_name,
+                    state=source_config_state,
+                    data_cache=source_config_cache,
+                    created_at=now,
+                    updated_at=now,
+                )
+    return True, f"Copied '{source_config_display_name}' to {len(destinations)} user(s)."
+
+
+def _database_admin_password():
+    configured_password = os.getenv("PGSTOCKS_ADMIN_PASSWORD")
+    if configured_password:
+        return configured_password
+    try:
+        configured_password = st.secrets.get("admin_password")
+        if configured_password:
+            return str(configured_password)
+        pgstocks_settings = st.secrets.get("pgstocks", {})
+        if isinstance(pgstocks_settings, dict):
+            configured_password = pgstocks_settings.get("admin_password")
+    except Exception:
+        return None
+    return str(configured_password) if configured_password else None
 
 
 def _load_user_store(username):
@@ -912,7 +1075,7 @@ def _append_ranked_peers(
         provider_strategy_signature = (
             provider,
             strategy_key,
-        ) if provider != "UNKNOWN" and strategy_key else None
+        ) if strategy_key else None
         provider_asset_signature = (
             provider,
             candidate["Assets"],
@@ -1066,19 +1229,37 @@ def _normalize_strategy_name(value):
 def _fetch_security_metadata_cached(ticker):
     normalized_ticker = str(ticker or "").strip().upper()
     cached_entry = load_ticker_cache_entry(normalized_ticker)
+    cached_metadata = None
     if cached_entry and cached_entry.metadata:
-        metadata = _empty_security_metadata(normalized_ticker)
-        metadata.update(cached_entry.metadata)
-        metadata["ticker"] = normalized_ticker
-        metadata["name"] = metadata.get("name") or normalized_ticker
-        return metadata
+        cached_metadata = _empty_security_metadata(normalized_ticker)
+        cached_metadata.update(cached_entry.metadata)
+        cached_metadata["ticker"] = normalized_ticker
+        cached_metadata["name"] = cached_metadata.get("name") or normalized_ticker
+        checked_at = cached_entry.metadata_last_checked_at
+        if checked_at is not None:
+            now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
+            age = now_utc - checked_at
+            refresh_interval = (
+                METADATA_ERROR_RETRY_INTERVAL
+                if cached_metadata.get("error")
+                else METADATA_REFRESH_INTERVAL
+            )
+            if age < refresh_interval:
+                return cached_metadata
+
+    def stale_metadata_for(error):
+        if cached_metadata:
+            stale = cached_metadata.copy()
+            stale["error"] = str(error)
+            return stale
+        raise TransientLookupError(str(error))
 
     metadata = _empty_security_metadata(normalized_ticker)
     try:
         instrument = yf.Ticker(normalized_ticker)
     except Exception as exc:
         if _is_transient_lookup_error(exc):
-            raise TransientLookupError(str(exc)) from exc
+            return stale_metadata_for(exc)
         metadata["error"] = str(exc)
         refresh_ticker_metadata(normalized_ticker, {"error": str(exc)})
         return metadata
@@ -1089,6 +1270,8 @@ def _fetch_security_metadata_cached(ticker):
         info = instrument.info or {}
     except Exception as exc:
         info_error = str(exc)
+    if info_error and _is_transient_lookup_error(info_error):
+        return stale_metadata_for(info_error)
 
     metadata["name"] = _first_present(
         info, ("longName", "shortName", "displayName", "name")
@@ -1142,7 +1325,7 @@ def _fetch_security_metadata_cached(ticker):
         if error_messages:
             combined_error = " | ".join(error_messages)
             if _is_transient_lookup_error(combined_error):
-                raise TransientLookupError(combined_error)
+                return stale_metadata_for(combined_error)
             metadata["error"] = combined_error
 
     refresh_ticker_metadata(normalized_ticker, metadata)
@@ -1252,7 +1435,6 @@ def _discover_peer_funds_cached(
         if not symbol or symbol == ticker.upper():
             continue
 
-        metadata = None
         family = (
             quote.get("fundFamily")
             or quote.get("family")
@@ -1267,12 +1449,6 @@ def _discover_peer_funds_cached(
         )
         quote_category = _first_present(quote, ("categoryName", "category")) or category
         inferred_provider = _infer_provider_from_fund_name(display_name)
-        if not family and not inferred_provider:
-            metadata = fetch_security_metadata(symbol)
-            family = metadata["family"] or family
-            quote_category = metadata["category"] or quote_category
-            display_name = metadata["name"] or display_name
-            inferred_provider = _infer_provider_from_fund_name(display_name)
 
         provider = _normalize_provider_name(family) or inferred_provider
         assets = _coerce_assets(
@@ -1292,7 +1468,7 @@ def _discover_peer_funds_cached(
                 "Ticker": symbol,
                 "Name": display_name,
                 "Category": quote_category or category,
-                "Family": family,
+                "Family": family or provider or "",
                 "Provider": provider or "UNKNOWN",
                 "Assets": assets,
                 "StrategyKey": _normalize_strategy_name(display_name),
@@ -1315,9 +1491,13 @@ def _discover_peer_funds_cached(
     selection_note = None
     used_providers = set()
     source_strategy_key = _normalize_strategy_name(source_name or ticker)
-    used_strategies = {source_strategy_key} if source_strategy_key else set()
-    selected_tickers = set()
     source_provider = _normalize_provider_name(source_family)
+    used_strategies = (
+        {(source_provider or "UNKNOWN", source_strategy_key)}
+        if source_strategy_key
+        else set()
+    )
+    selected_tickers = set()
     used_provider_assets = set()
 
     phase_counts = []
@@ -1379,18 +1559,40 @@ def _discover_peer_funds_cached(
 
 
 def discover_peer_funds(
-    ticker, category, quote_type, exchange, source_family, source_name, peer_limit
+    ticker,
+    category,
+    quote_type,
+    exchange,
+    source_family,
+    source_name,
+    peer_limit,
+    excluded_tickers=(),
 ):
     try:
-        return _discover_peer_funds_cached(
+        ranked_peers, error, note = _discover_peer_funds_cached(
             ticker,
             category,
             quote_type,
             exchange,
             source_family,
             source_name,
-            peer_limit,
+            FUND_PEER_CANDIDATE_COUNT,
         )
+        if error:
+            return [], error, note
+        excluded = {str(value).strip().upper() for value in excluded_tickers}
+        excluded.add(str(ticker or "").strip().upper())
+        eligible_peers = [
+            peer for peer in ranked_peers if peer["Ticker"].upper() not in excluded
+        ]
+        selected_peers = eligible_peers[: max(0, int(peer_limit))]
+        if len(selected_peers) < peer_limit:
+            note = (
+                f"Only {len(selected_peers)} eligible peers were available for the selected criteria."
+            )
+        else:
+            note = None
+        return selected_peers, None, note
     except TransientLookupError as exc:
         return [], _format_lookup_error(exc, context="Automatic fund peer lookup"), None
 
@@ -1462,10 +1664,12 @@ def _discover_peer_stocks_cached(
 
     quotes = response.get("quotes", []) if isinstance(response, dict) else []
     candidates = []
+    seen_symbols = {ticker.upper()}
     for quote in quotes:
         symbol = (quote.get("symbol") or quote.get("ticker") or "").upper()
-        if not symbol or symbol == ticker.upper():
+        if not symbol or symbol in seen_symbols:
             continue
+        seen_symbols.add(symbol)
 
         quote_exchange = (quote.get("exchange") or "").upper()
         market_cap = _coerce_equity_market_cap(quote)
@@ -1531,13 +1735,13 @@ def _discover_peer_stocks_cached(
     phase_counts.append(add_phase(require_primary_exchange=False, max_size_band=1))
     phase_counts.append(add_phase(require_primary_exchange=False, max_size_band=None))
 
-    if len(selected_peers) < peer_limit:
-        selection_note = (
-            f"Only {len(selected_peers)} related stocks were available for the selected screening criteria."
-        )
-    elif industry and peer_field == "sector":
+    if industry and peer_field == "sector":
         selection_note = (
             "Industry screening was unavailable, so sector screening was used instead."
+        )
+    elif len(selected_peers) < peer_limit:
+        selection_note = (
+            f"Only {len(selected_peers)} related stocks were available for the selected screening criteria."
         )
     elif phase_counts[2] > 0 or phase_counts[3] > 0 or phase_counts[4] > 0:
         selection_note = (
@@ -1548,12 +1752,40 @@ def _discover_peer_stocks_cached(
 
 
 def discover_peer_stocks(
-    ticker, sector, industry, exchange, source_market_cap, peer_limit
+    ticker,
+    sector,
+    industry,
+    exchange,
+    source_market_cap,
+    peer_limit,
+    excluded_tickers=(),
 ):
     try:
-        return _discover_peer_stocks_cached(
-            ticker, sector, industry, exchange, source_market_cap, peer_limit
+        ranked_peers, error, note = _discover_peer_stocks_cached(
+            ticker,
+            sector,
+            industry,
+            exchange,
+            source_market_cap,
+            250,
         )
+        if error:
+            return [], error, note
+        excluded = {str(value).strip().upper() for value in excluded_tickers}
+        excluded.add(str(ticker or "").strip().upper())
+        eligible_peers = [
+            peer for peer in ranked_peers if peer["Ticker"].upper() not in excluded
+        ]
+        selected_peers = eligible_peers[: max(0, int(peer_limit))]
+        if len(selected_peers) < peer_limit:
+            note = (
+                f"Only {len(selected_peers)} related stocks were available for the selected criteria."
+            )
+        elif note and "Industry screening was unavailable" in note:
+            pass
+        else:
+            note = None
+        return selected_peers, None, note
     except TransientLookupError as exc:
         return [], _format_lookup_error(exc, context="Automatic stock peer lookup"), None
 
@@ -1632,6 +1864,207 @@ def build_stock_peer_table(manual_peers, auto_peers, peer_source):
         )
 
     return pd.DataFrame(rows)
+
+
+def _render_database_admin_panel():
+    configured_password = _database_admin_password()
+    configured_hash = (
+        hashlib.sha256(configured_password.encode("utf-8")).hexdigest()
+        if configured_password
+        else None
+    )
+    with st.sidebar.expander("Database administration", expanded=False):
+        if not configured_password:
+            st.info(
+                "Set PGSTOCKS_ADMIN_PASSWORD or the admin_password Streamlit secret "
+                "to enable database administration."
+            )
+            st.session_state.pop("database_admin_auth_hash", None)
+            return
+
+        authenticated_hash = st.session_state.get("database_admin_auth_hash")
+        if not authenticated_hash or not hmac.compare_digest(
+            authenticated_hash, configured_hash
+        ):
+            with st.form("database_admin_sign_in"):
+                entered_password = st.text_input(
+                    "Admin password", type="password", key="database_admin_password"
+                )
+                submitted = st.form_submit_button("Unlock database tools")
+            if submitted:
+                if hmac.compare_digest(entered_password, configured_password):
+                    st.session_state["database_admin_auth_hash"] = configured_hash
+                    st.session_state["database_admin_feedback"] = None
+                    st.rerun()
+                st.error("Incorrect administrator password.")
+            return
+
+        st.caption(f"User database: {DB_FILE}")
+        if st.button("Lock database tools", key="database_admin_sign_out"):
+            st.session_state.pop("database_admin_auth_hash", None)
+            st.rerun()
+
+        feedback = st.session_state.get("database_admin_feedback")
+        if isinstance(feedback, tuple) and len(feedback) == 2:
+            feedback = {"level": feedback[0], "message": feedback[1]}
+            st.session_state["database_admin_feedback"] = feedback
+        if isinstance(feedback, dict) and feedback.get("message"):
+            getattr(st, feedback.get("level", "info"))(feedback["message"])
+
+        users = list(User.select().order_by(User.username))
+        user_names = [user.username for user in users]
+        guest_configurations = _guest_configurations_for_admin()
+        user_rows = []
+        user_rows.append(
+            {
+                "Username": "Guest (local settings)",
+                "Created": None,
+                "Last login": None,
+                "Configurations": len(guest_configurations),
+            }
+        )
+        for user in users:
+            user_rows.append(
+                {
+                    "Username": user.username,
+                    "Created": user.created_at,
+                    "Last login": user.last_login,
+                    "Configurations": UserConfiguration.select()
+                    .where(UserConfiguration.user == user)
+                    .count(),
+                }
+            )
+        st.dataframe(pd.DataFrame(user_rows), width="stretch", hide_index=True)
+
+        with st.form("database_admin_add_user"):
+            new_username = st.text_input("New username")
+            new_password = st.text_input("Initial password", type="password")
+            add_user = st.form_submit_button("Add user")
+        if add_user:
+            created_user = _create_user(new_username, new_password)
+            st.session_state["database_admin_feedback"] = (
+                {"level": "success", "message": f"Added user '{created_user.username}'."}
+                if created_user
+                else {
+                    "level": "error",
+                    "message": "Choose a unique username and a non-empty password.",
+                }
+            )
+            st.rerun()
+
+        if user_names:
+            with st.form("database_admin_reset_password"):
+                reset_username = st.selectbox("User to reset", user_names)
+                reset_password = st.text_input("New password", type="password")
+                reset_user = st.form_submit_button("Reset password")
+            if reset_user:
+                reset = _set_user_password(reset_username, reset_password)
+                st.session_state["database_admin_feedback"] = (
+                    {
+                        "level": "success",
+                        "message": f"Reset the password for '{reset_username}'.",
+                    }
+                    if reset
+                    else {
+                        "level": "error",
+                        "message": "Enter a new password for an existing user.",
+                    }
+                )
+                st.rerun()
+
+            delete_username = st.selectbox(
+                "User to drop", user_names, key="database_admin_delete_username"
+            )
+            confirm_delete = st.checkbox(
+                f"Confirm deletion of {delete_username}",
+                key=f"database_admin_confirm_delete_{delete_username}",
+            )
+            delete_user = st.button("Drop user", key="database_admin_delete_submit")
+            if delete_user:
+                deleted = confirm_delete and _delete_user(delete_username)
+                st.session_state["database_admin_feedback"] = (
+                    {
+                        "level": "success",
+                        "message": f"Deleted user '{delete_username}' and their configurations.",
+                    }
+                    if deleted
+                    else {
+                        "level": "warning",
+                        "message": "Confirm the deletion and choose an existing user.",
+                    }
+                )
+                if deleted and st.session_state.get("logged_in_user") == delete_username:
+                    st.session_state["logged_in_user"] = None
+                    st.session_state.pop("loaded_store_identity", None)
+                st.rerun()
+
+            st.subheader("Copy a configuration")
+            source_options = [GUEST_ADMIN_SOURCE, *user_names]
+            source_username = st.selectbox(
+                "Copy from user",
+                source_options,
+                format_func=lambda value: (
+                    "Guest (local settings)"
+                    if value == GUEST_ADMIN_SOURCE
+                    else value
+                ),
+                key="database_admin_copy_source_user",
+            )
+            if source_username == GUEST_ADMIN_SOURCE:
+                source_config_names = list(guest_configurations)
+            else:
+                source_user = User.get(User.username == source_username)
+                source_config_names = [
+                    config.name
+                    for config in UserConfiguration.select()
+                    .where(UserConfiguration.user == source_user)
+                    .order_by(UserConfiguration.name)
+                ]
+            if source_config_names:
+                source_config_name = st.selectbox(
+                    "Source configuration",
+                    source_config_names,
+                    format_func=lambda value: (
+                        "Current guest settings"
+                        if value == GUEST_CURRENT_CONFIG
+                        else value
+                    ),
+                    key=f"database_admin_copy_source_config_{source_username}",
+                )
+                destination_user_names = [
+                    username
+                    for username in user_names
+                    if source_username == GUEST_ADMIN_SOURCE
+                    or username != source_username
+                ]
+                destinations = st.multiselect(
+                    "Copy to users",
+                    destination_user_names,
+                    key="database_admin_copy_destinations",
+                )
+                destination_config_name = st.text_input(
+                    "Destination configuration name (blank keeps the source name)",
+                    key="database_admin_copy_name",
+                )
+                overwrite_existing = st.checkbox(
+                    "Overwrite a configuration with the same name",
+                    key="database_admin_copy_overwrite",
+                )
+                if st.button("Copy configuration", key="database_admin_copy_submit"):
+                    succeeded, message = _copy_configuration_to_users(
+                        source_username,
+                        source_config_name,
+                        destinations,
+                        destination_config_name=destination_config_name,
+                        overwrite=overwrite_existing,
+                    )
+                    st.session_state["database_admin_feedback"] = {
+                        "level": "success" if succeeded else "warning",
+                        "message": message,
+                    }
+                    st.rerun()
+            else:
+                st.caption("The selected source user has no saved configurations.")
 
 
 st.title("Stock Performance Tracker")
@@ -1716,6 +2149,8 @@ with st.sidebar.expander("User sign-in", expanded=True):
             st.session_state["login_feedback"].get("level", "info"),
         )(st.session_state["login_feedback"]["message"])
 
+_render_database_admin_panel()
+
 state_store = load_application_store()
 saved_state = state_store["current_state"]
 saved_configurations = state_store["saved_configurations"]
@@ -1733,6 +2168,7 @@ period_options = {
     "Max": None,
     "5 Years": pd.DateOffset(years=5),
     "3 Years": pd.DateOffset(years=3),
+    "2 Years": pd.DateOffset(years=2),
     "1 Year": pd.DateOffset(years=1),
     "6 Months": pd.DateOffset(months=6),
     "3 Months": pd.DateOffset(months=3),
@@ -1983,6 +2419,7 @@ if peer_source:
                 peer_source_metadata["family"],
                 peer_source_metadata["name"],
                 peer_count,
+                manual_peers,
             )
         elif _is_equity_quote_type(peer_source_metadata["quote_type"]):
             auto_peers, peer_lookup_error, peer_lookup_note = discover_peer_stocks(
@@ -1992,16 +2429,12 @@ if peer_source:
                 peer_source_metadata["exchange"],
                 peer_source_metadata["market_cap"],
                 peer_count,
+                manual_peers,
             )
         else:
             peer_lookup_error = (
                 "Automatic peer lookup currently supports mutual funds, ETFs, and stocks."
             )
-        excluded = {peer_source, *manual_peers}
-        auto_peers = [
-            peer for peer in auto_peers if peer["Ticker"] not in excluded
-        ][:peer_count]
-
 comparison_tickers = list(tickers)
 if include_peers_in_chart:
     comparison_tickers = dedupe_tickers(
