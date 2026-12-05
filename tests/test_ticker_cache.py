@@ -187,7 +187,7 @@ def test_fetch_history_backfills_earlier_dates_when_cache_is_fresh_at_end(tmp_pa
 
     assert info == {"used_saved_cache": True, "refreshed_cache": True}
     assert download_calls == [
-        ("AAPL", pd.Timestamp("2024-01-02"))
+        ("AAPL", pd.Timestamp("2024-01-04"))
     ]
     assert frame.index.tolist() == list(pd.to_datetime([
         "2024-01-01",
@@ -230,7 +230,7 @@ def test_fetch_history_initial_download_stores_full_available_history(tmp_path, 
     assert loaded.history_frame["Adj Close"].tolist() == [8.0, 9.0, 10.0]
 
 
-def test_fetch_history_downloads_only_missing_edges(tmp_path, monkeypatch):
+def test_fetch_history_uses_one_full_download_for_both_missing_edges(tmp_path, monkeypatch):
     db_path = tmp_path / "ticker-cache.db"
     initialize_ticker_cache_database(str(db_path))
 
@@ -244,28 +244,25 @@ def test_fetch_history_downloads_only_missing_edges(tmp_path, monkeypatch):
 
     def fake_full_download(symbol, end):
         download_calls.append(("full", symbol, pd.Timestamp(end)))
-        if pd.Timestamp(end) == pd.Timestamp("2024-01-01"):
+        if pd.Timestamp(end) == pd.Timestamp("2024-01-04"):
             return pd.DataFrame(
-                {"Adj Close": [11.0]},
-                index=pd.to_datetime(["2024-01-01"]),
+                {"Adj Close": [11.0, 12.0, 13.0, 14.0]},
+                index=pd.to_datetime(
+                    ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+                ),
             )
 
-    def fake_range_download(symbol, start, end):
-        download_calls.append(("range", symbol, pd.Timestamp(start), pd.Timestamp(end)))
-        return pd.DataFrame(
-            {"Adj Close": [14.0]},
-            index=pd.to_datetime(["2024-01-04"]),
-        )
+    def fail_on_range_download(*args):
+        raise AssertionError("range download was redundant")
 
     monkeypatch.setattr(ticker_cache, "_download_full_history_frame", fake_full_download)
-    monkeypatch.setattr(ticker_cache, "_download_history_frame", fake_range_download)
+    monkeypatch.setattr(ticker_cache, "_download_history_frame", fail_on_range_download)
 
     frame, info = fetch_history_with_cache("MSFT", "2024-01-01", "2024-01-04")
 
     assert info == {"used_saved_cache": True, "refreshed_cache": True}
     assert download_calls == [
-        ("full", "MSFT", pd.Timestamp("2024-01-01")),
-        ("range", "MSFT", pd.Timestamp("2024-01-04"), pd.Timestamp("2024-01-04")),
+        ("full", "MSFT", pd.Timestamp("2024-01-04")),
     ]
     assert frame["Adj Close"].tolist() == [11.0, 12.0, 13.0, 14.0]
 

@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
+import streamlit as st
 import yfinance as yf
 from peewee import (
+    BooleanField,
     CharField,
     DateTimeField,
     FloatField,
@@ -52,6 +54,8 @@ class TickerHistoryCacheEntryModel(Model):
     last_record_date = DateTimeField(null=True)
     last_checked_at = DateTimeField(null=True)
     latest_adjusted_close = FloatField(null=True)
+    history_complete = BooleanField(default=False)
+    last_backfill_checked_at = DateTimeField(null=True)
     created_at = DateTimeField(default=_utc_now)
     updated_at = DateTimeField(default=_utc_now)
 
@@ -67,6 +71,10 @@ class TickerCacheEntry:
     history_frame: Optional[pd.DataFrame] = None
     last_record_date: Optional[pd.Timestamp] = None
     last_checked_at: Optional[pd.Timestamp] = None
+    metadata_last_checked_at: Optional[pd.Timestamp] = None
+    history_last_checked_at: Optional[pd.Timestamp] = None
+    history_complete: bool = False
+    last_backfill_checked_at: Optional[pd.Timestamp] = None
     latest_adjusted_close: Optional[float] = None
     created_at: Optional[pd.Timestamp] = None
     updated_at: Optional[pd.Timestamp] = None
@@ -79,6 +87,20 @@ def initialize_ticker_cache_database(db_path=None):
     DATABASE.init(str(target_path), pragmas={"foreign_keys": 1})
     DATABASE.connect(reuse_if_open=True)
     DATABASE.create_tables([TickerMetadataCacheEntryModel, TickerHistoryCacheEntryModel])
+    history_table = TickerHistoryCacheEntryModel._meta.table_name
+    existing_columns = {
+        row[1]
+        for row in DATABASE.execute_sql(f'PRAGMA table_info("{history_table}")').fetchall()
+    }
+    if "history_complete" not in existing_columns:
+        DATABASE.execute_sql(
+            f'ALTER TABLE "{history_table}" '
+            "ADD COLUMN history_complete INTEGER NOT NULL DEFAULT 0"
+        )
+    if "last_backfill_checked_at" not in existing_columns:
+        DATABASE.execute_sql(
+            f'ALTER TABLE "{history_table}" ADD COLUMN last_backfill_checked_at DATETIME'
+        )
     return str(target_path)
 
 
@@ -104,10 +126,22 @@ def _coerce_timestamp(value):
     return timestamp.normalize()
 
 
+def _coerce_datetime(value):
+    if value is None:
+        return None
+    try:
+        timestamp = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_convert(None)
+    return timestamp
+
+
 def _format_datetime(value):
     if value is None:
         return None
-    timestamp = _coerce_timestamp(value)
+    timestamp = _coerce_datetime(value)
     if timestamp is None:
         return None
     return timestamp.to_pydatetime()
@@ -214,6 +248,23 @@ def _latest_weekday(value):
     return timestamp
 
 
+def _market_session_date(value=None):
+    timestamp = pd.Timestamp.now(tz="UTC") if value is None else pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.tz_localize("UTC")
+    local_timestamp = timestamp.tz_convert("America/New_York")
+    session_date = local_timestamp.normalize()
+    if local_timestamp.hour < 18:
+        session_date -= pd.Timedelta(days=1)
+    return _latest_weekday(session_date)
+
+
+def _checked_this_market_session(value, now=None):
+    if value is None:
+        return False
+    return _market_session_date(value) >= _market_session_date(now)
+
+
 def _combine_history_frames(frames):
     valid_frames = [
         _ensure_history_frame(frame)
@@ -279,6 +330,10 @@ def _build_entry_from_model(metadata_record, history_record):
         history_frame=history_frame,
         last_record_date=_coerce_timestamp(history_record.last_record_date) if history_record is not None else None,
         last_checked_at=_coerce_timestamp((metadata_record.last_checked_at if metadata_record is not None else None) or (history_record.last_checked_at if history_record is not None else None)),
+        metadata_last_checked_at=_coerce_datetime(metadata_record.last_checked_at) if metadata_record is not None else None,
+        history_last_checked_at=_coerce_datetime(history_record.last_checked_at) if history_record is not None else None,
+        history_complete=bool(history_record.history_complete) if history_record is not None else False,
+        last_backfill_checked_at=_coerce_datetime(history_record.last_backfill_checked_at) if history_record is not None else None,
         latest_adjusted_close=_coerce_float(history_record.latest_adjusted_close) if history_record is not None else None,
         created_at=_coerce_timestamp((metadata_record.created_at if metadata_record is not None else None) or (history_record.created_at if history_record is not None else None)),
         updated_at=_coerce_timestamp((metadata_record.updated_at if metadata_record is not None else None) or (history_record.updated_at if history_record is not None else None)),
@@ -305,16 +360,34 @@ def refresh_ticker_metadata(symbol, metadata, *, last_checked_at=None):
     )
 
 
-def refresh_ticker_history(symbol, history_frame, *, metadata=None, last_checked_at=None):
+def refresh_ticker_history(
+    symbol,
+    history_frame,
+    *,
+    metadata=None,
+    last_checked_at=None,
+    full_history=False,
+    backfill_checked=False,
+):
     return upsert_ticker_cache_entry(
         symbol,
         history_frame=history_frame,
         metadata=metadata,
         last_checked_at=last_checked_at,
+        full_history=full_history,
+        backfill_checked=backfill_checked,
     )
 
 
-def upsert_ticker_cache_entry(symbol, *, history_frame=None, metadata=None, last_checked_at=None):
+def upsert_ticker_cache_entry(
+    symbol,
+    *,
+    history_frame=None,
+    metadata=None,
+    last_checked_at=None,
+    full_history=False,
+    backfill_checked=False,
+):
     normalized_symbol = _normalize_symbol(symbol)
     if not normalized_symbol:
         return None
@@ -367,6 +440,13 @@ def upsert_ticker_cache_entry(symbol, *, history_frame=None, metadata=None, last
         history_record.last_record_date = None
         history_record.latest_adjusted_close = None
 
+    if should_update_history:
+        history_record.last_checked_at = _format_datetime(last_checked_at or now)
+    if full_history and should_update_history and combined_history is not None:
+        history_record.history_complete = True
+    if backfill_checked:
+        history_record.last_backfill_checked_at = _format_datetime(last_checked_at or now)
+
     if metadata_payload:
         metadata_record.metadata_json = json.dumps(metadata_payload)
         if metadata_payload.get("name"):
@@ -383,13 +463,36 @@ def upsert_ticker_cache_entry(symbol, *, history_frame=None, metadata=None, last
         metadata_record.currency = (metadata_payload.get("currency") or "") or None
         metadata_record.error = (metadata_payload.get("error") or "") or None
 
-    metadata_record.last_checked_at = _format_datetime(last_checked_at or now)
-    metadata_record.updated_at = now
-    history_record.last_checked_at = _format_datetime(last_checked_at or now)
-    history_record.updated_at = now
+    if metadata is not None:
+        metadata_record.last_checked_at = _format_datetime(last_checked_at or now)
+        metadata_record.updated_at = now
+    if should_update_history or full_history or backfill_checked:
+        history_record.updated_at = now
     metadata_record.save()
     history_record.save()
     return _build_entry_from_model(metadata_record, history_record)
+
+
+def mark_ticker_history_checked(
+    symbol, *, last_checked_at=None, backfill_checked=False
+):
+    normalized_symbol = _normalize_symbol(symbol)
+    if not normalized_symbol:
+        return None
+    now = _format_datetime(last_checked_at or _utc_now())
+    history_record = TickerHistoryCacheEntryModel.get_or_none(
+        TickerHistoryCacheEntryModel.symbol == normalized_symbol
+    )
+    if history_record is None:
+        history_record = TickerHistoryCacheEntryModel.create(
+            symbol=normalized_symbol, created_at=now, updated_at=now
+        )
+    history_record.last_checked_at = now
+    if backfill_checked:
+        history_record.last_backfill_checked_at = now
+    history_record.updated_at = now
+    history_record.save()
+    return history_record
 
 
 def fetch_history_with_cache(symbol, start, end):
@@ -404,37 +507,71 @@ def fetch_history_with_cache(symbol, start, end):
     cached_entry = load_ticker_cache_entry(normalized_symbol)
 
     if cached_entry is None or cached_entry.history_frame is None or cached_entry.history_frame.empty:
+        now = _utc_now()
+        if cached_entry and _checked_this_market_session(
+            cached_entry.history_last_checked_at, now
+        ):
+            return None, {"used_saved_cache": True, "refreshed_cache": False}
         full_frame = _download_full_history_frame(normalized_symbol, requested_end)
         refreshed_cache = full_frame is not None and not full_frame.empty
         if refreshed_cache:
-            refresh_ticker_history(normalized_symbol, full_frame, metadata={})
+            refresh_ticker_history(normalized_symbol, full_frame, full_history=True)
+        else:
+            mark_ticker_history_checked(normalized_symbol)
         filtered = _filter_history_frame(full_frame, requested_start, requested_end)
         return filtered, {"used_saved_cache": False, "refreshed_cache": refreshed_cache}
 
     cached_history = cached_entry.history_frame.copy()
     cached_start = cached_history.index.min().normalize()
     cached_end = cached_history.index.max().normalize()
-    missing_frames = []
+    now = _utc_now()
+    needs_backfill = (
+        requested_start < cached_start
+        and not cached_entry.history_complete
+        and not _checked_this_market_session(cached_entry.last_backfill_checked_at, now)
+    )
+    needs_latest_check = (
+        cached_end < requested_end
+        and not _checked_this_market_session(cached_entry.history_last_checked_at, now)
+    )
+    needs_historical_extension = cached_end < requested_end and requested_end < _market_session_date(now)
 
-    if requested_start < cached_start:
-        earlier_end = (cached_start - pd.Timedelta(days=1)).normalize()
-        earlier_history = _download_full_history_frame(normalized_symbol, earlier_end)
-        if earlier_history is not None and not earlier_history.empty:
-            missing_frames.append(earlier_history)
+    if needs_backfill:
+        full_history = _download_full_history_frame(normalized_symbol, requested_end)
+        if full_history is not None and not full_history.empty:
+            combined_history = _combine_history_frames([cached_history, full_history])
+            refresh_ticker_history(
+                normalized_symbol,
+                combined_history,
+                full_history=True,
+                backfill_checked=True,
+            )
+            filtered = _filter_history_frame(combined_history, requested_start, requested_end)
+            return filtered, {"used_saved_cache": True, "refreshed_cache": True}
+        mark_ticker_history_checked(normalized_symbol, backfill_checked=True)
+        filtered = _filter_history_frame(cached_history, requested_start, requested_end)
+        return filtered, {"used_saved_cache": True, "refreshed_cache": False}
 
-    if cached_end < requested_end:
+    if needs_latest_check or needs_historical_extension:
         later_start = (cached_end + pd.Timedelta(days=1)).normalize()
         later_history = _download_history_frame(normalized_symbol, later_start, requested_end)
         if later_history is not None and not later_history.empty:
-            missing_frames.append(later_history)
+            combined_history = _combine_history_frames([cached_history, later_history])
+            refresh_ticker_history(normalized_symbol, combined_history)
+            filtered = _filter_history_frame(combined_history, requested_start, requested_end)
+            return filtered, {"used_saved_cache": True, "refreshed_cache": True}
+        mark_ticker_history_checked(normalized_symbol)
 
-    if missing_frames:
-        combined_history = _combine_history_frames([cached_history, *missing_frames])
-        refresh_ticker_history(normalized_symbol, combined_history, metadata={})
-        filtered = _filter_history_frame(combined_history, requested_start, requested_end)
-        return filtered, {"used_saved_cache": True, "refreshed_cache": True}
+    if needs_backfill or needs_latest_check or needs_historical_extension:
+        # A failed or empty response is checked once per market session, preventing
+        # reruns from repeatedly calling Yahoo while retaining retry on the next session.
+        cached_entry = load_ticker_cache_entry(normalized_symbol)
+        cached_history = cached_entry.history_frame if cached_entry and cached_entry.history_frame is not None else cached_history
 
-    filtered = _filter_history_frame(cached_history, requested_start, requested_end)
+    if cached_history is not None and not cached_history.empty:
+        filtered = _filter_history_frame(cached_history, requested_start, requested_end)
+    else:
+        filtered = None
     return filtered, {"used_saved_cache": True, "refreshed_cache": False}
 
 
@@ -452,8 +589,8 @@ def _prepare_downloaded_history(data):
     return frame.sort_index()
 
 
-def _download_full_history_frame(symbol, end):
-    requested_end = pd.Timestamp(end).normalize()
+@st.cache_data(show_spinner=False, ttl=21600, max_entries=1000)
+def _download_full_history_cached(symbol, end, market_session_key):
     try:
         data = yf.download(symbol, period="max", progress=False, auto_adjust=True)
     except Exception:
@@ -462,10 +599,17 @@ def _download_full_history_frame(symbol, end):
     frame = _prepare_downloaded_history(data)
     if frame is None:
         return None
-    return frame.loc[frame.index <= requested_end].sort_index()
+    return frame.sort_index()
 
 
-def _download_history_frame(symbol, start, end):
+def _download_full_history_frame(symbol, end):
+    return _download_full_history_cached(
+        symbol, end, _market_session_date().strftime("%Y-%m-%d")
+    )
+
+
+@st.cache_data(show_spinner=False, ttl=21600, max_entries=2000)
+def _download_history_cached(symbol, start, end, market_session_key):
     requested_start = pd.Timestamp(start).normalize()
     requested_end = pd.Timestamp(end).normalize()
     if requested_start > requested_end:
@@ -476,3 +620,12 @@ def _download_history_frame(symbol, start, end):
     except Exception:
         return None
     return _prepare_downloaded_history(data)
+
+
+def _download_history_frame(symbol, start, end):
+    return _download_history_cached(
+        symbol,
+        start,
+        end,
+        _market_session_date().strftime("%Y-%m-%d"),
+    )
