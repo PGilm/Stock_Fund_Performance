@@ -1,7 +1,7 @@
 [project]
 name = "stock"
 version = "0.1.0"
-description = "Add your description here"
+description = "Streamlit dashboard comparing stock, fund and index performance, with peer discovery and saved configurations"
 readme = "README.md"
 authors = [
     { name = "PGilm", email = "PhilipGilman@gmail.com" }
@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "matplotlib>=3.11.1",
+    "pandas>=3.0.5",
     "peewee>=4.3.0",
     "platformdirs>=4.11.1",
     "streamlit>=1.61.1",

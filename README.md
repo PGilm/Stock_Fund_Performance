@@ -21,10 +21,10 @@ This app lets you:
 
 ## Quick start
 
-1. Install the dependencies:
+1. Install the dependencies with [uv](https://docs.astral.sh/uv/). `pyproject.toml` and `uv.lock` are the single source of truth for dependencies, and the Python version comes from `.python-version`:
 
    ```bash
-   pip install -r requirements.txt
+   uv sync
    ```
 
 2. Create your local environment file from the example:
@@ -33,10 +33,10 @@ This app lets you:
    cp .env.example .env
    ```
 
-3. Run the application:
+3. Run the application (`--env-file .env` loads the file from step 2):
 
    ```bash
-   streamlit run pgStocks.py
+   uv run --env-file .env streamlit run pgStocks.py
    ```
 
 4. Open the URL shown by Streamlit in your browser.

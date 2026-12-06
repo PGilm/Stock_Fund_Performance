@@ -534,7 +534,7 @@ def fetch_history_with_cache(symbol, start, end):
         cached_end < requested_end
         and not _checked_this_market_session(cached_entry.history_last_checked_at, now)
     )
-    needs_historical_extension = cached_end < requested_end and requested_end < _market_session_date(now)
+    needs_historical_extension = cached_end < requested_end and requested_end < _market_session_date(now).tz_localize(None)
 
     if needs_backfill:
         full_history = _download_full_history_frame(normalized_symbol, requested_end)
