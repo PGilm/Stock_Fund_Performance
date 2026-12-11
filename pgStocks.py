@@ -89,6 +89,9 @@ import os
 import re
 import secrets
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -137,6 +140,7 @@ METADATA_ERROR_RETRY_INTERVAL = datetime.timedelta(hours=1)  # entries that hold
 
 # --- Authentication settings -----------------------------------------------
 PASSWORD_HASH_ITERATIONS = 250_000  # PBKDF2 rounds for newly created hashes
+DEFAULT_DATABASE_ADMIN_PASSWORD = "Admin"
 # Original hash format (fixed salt, 100k rounds, bare hex digest).  Still accepted at
 # sign-in and silently upgraded to the salted format afterwards.
 LEGACY_PASSWORD_SALT = b"pgStocks_auth_salt"
@@ -381,11 +385,21 @@ def _set_user_password(username, password):
 # 5. SETTINGS STATE  (normalise, snapshot from widgets, apply to widgets)
 # ============================================================================
 def _default_store():
-    """An empty store: default settings, no saved configurations, none selected."""
+    """A fresh store with the built-in settings selected as its Default configuration."""
+    default_state = DEFAULT_STATE.copy()
+    created_at = _utc_now_iso()
     return {
-        "current_state": DEFAULT_STATE.copy(),
-        "saved_configurations": {},
-        "selected_configuration": None,
+        "current_state": default_state.copy(),
+        "saved_configurations": {
+            DEFAULT_CONFIG_NAME: {
+                "name": DEFAULT_CONFIG_NAME,
+                "state": default_state.copy(),
+                "data_cache": None,
+                "created_at": created_at,
+                "updated_at": created_at,
+            }
+        },
+        "selected_configuration": DEFAULT_CONFIG_NAME,
     }
 
 
@@ -579,7 +593,12 @@ def load_state_store():
         saved_configurations = {}
         selected_configuration = None
 
-    if selected_configuration not in saved_configurations:
+    if not saved_configurations:
+        default_entry = _default_store()["saved_configurations"][DEFAULT_CONFIG_NAME]
+        default_entry["state"] = current_state.copy()
+        saved_configurations[DEFAULT_CONFIG_NAME] = default_entry
+        selected_configuration = DEFAULT_CONFIG_NAME
+    elif selected_configuration not in saved_configurations:
         selected_configuration = None
 
     return {
@@ -727,10 +746,11 @@ def _persist_store(
 # 7. ADMINISTRATION HELPERS  (admin password, copying configurations)
 # ============================================================================
 def _database_admin_password():
-    """Return the configured admin password, or ``None`` when administration is off.
+    """Return the configured admin password, falling back to the built-in default.
 
     Looked up, in order, in: the ``PGSTOCKS_ADMIN_PASSWORD`` environment variable,
-    the ``admin_password`` Streamlit secret, then ``[pgstocks] admin_password``.
+    the ``admin_password`` Streamlit secret, ``[pgstocks] admin_password``, then
+    ``DEFAULT_DATABASE_ADMIN_PASSWORD``.
     """
     configured_password = os.getenv("PGSTOCKS_ADMIN_PASSWORD")
     if configured_password:
@@ -743,9 +763,9 @@ def _database_admin_password():
         if isinstance(pgstocks_settings, dict):
             configured_password = pgstocks_settings.get("admin_password")
     except Exception:
-        # No secrets file (or an unreadable one) simply means "not configured".
-        return None
-    return str(configured_password) if configured_password else None
+        # A secrets file is optional, including on Streamlit Community Cloud.
+        configured_password = None
+    return str(configured_password) if configured_password else DEFAULT_DATABASE_ADMIN_PASSWORD
 
 
 def _guest_configurations_for_admin():
@@ -869,6 +889,10 @@ class TransientLookupError(RuntimeError):
     exceptions, so the lookup is simply retried on the next rerun.
     """
 
+    def __init__(self, message, metadata=None):
+        super().__init__(message)
+        self.metadata = metadata
+
 
 def parse_ticker_input(raw_value):
     """Split a comma-separated string into unique, upper-cased tickers (order kept)."""
@@ -983,7 +1007,12 @@ def _is_transient_lookup_error(error_message):
     normalized = str(error_message).upper()
     transient_markers = (
         "401",
+        "403",
         "429",
+        "500",
+        "502",
+        "503",
+        "504",
         "CONNECTION",
         "RATE LIMIT",
         "TEMPORAR",
@@ -992,6 +1021,7 @@ def _is_transient_lookup_error(error_message):
         "TOO MANY REQUESTS",
         "TRY AFTER A WHILE",
         "UNAUTHORIZED",
+        "SERVICE UNAVAILABLE",
     )
     return any(marker in normalized for marker in transient_markers)
 
@@ -1257,6 +1287,50 @@ def _empty_security_metadata(ticker):
     }
 
 
+def _lookup_yahoo_search_name(ticker):
+    """Look up an exact ticker match through Yahoo's public search endpoint.
+
+    This endpoint can still fail or return no match, so its result is used only as a
+    secondary name source after yfinance metadata does not provide a real name.
+    """
+    query = urlencode({"q": ticker, "quotesCount": 10, "newsCount": 0})
+    request = Request(
+        f"https://query2.finance.yahoo.com/v1/finance/search?{query}",
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urlopen(request, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        return None, f"Yahoo search HTTP {exc.code}: {exc.reason}"
+    except (URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"Yahoo search failed: {exc}"
+
+    quotes = payload.get("quotes", []) if isinstance(payload, dict) else []
+    for quote in quotes:
+        if not isinstance(quote, dict):
+            continue
+        symbol = str(quote.get("symbol") or "").strip()
+        if symbol.upper() != ticker.upper():
+            continue
+        name = _first_present(quote, ("longname", "shortname", "name"))
+        if name and str(name).strip().casefold() != ticker.casefold():
+            return str(name).strip(), None
+    return None, None
+
+
+def _has_resolved_security_name(metadata, ticker):
+    name = str((metadata or {}).get("name") or "").strip()
+    return bool(name and name.casefold() != str(ticker).strip().casefold())
+
+
 @st.cache_data(show_spinner=False, ttl=LOOKUP_CACHE_TTL_SECONDS)
 def _fetch_security_metadata_cached(ticker):
     """Look up name, type, category/family or sector/industry, exchange, size and price.
@@ -1266,11 +1340,12 @@ def _fetch_security_metadata_cached(ticker):
       2. the shared SQLite ticker cache (24 hours, or one hour if the saved entry holds
          an error, so failed lookups are retried sooner),
       3. Yahoo Finance via ``yf.Ticker`` (``info`` first; for funds that still lack a
-         category or family, ``funds_data.fund_overview`` as a fallback).
+         category or family, ``funds_data.fund_overview`` as a fallback),
+      4. Yahoo Finance's search endpoint for an exact-symbol company name.
 
     On a transient failure (rate limit, 401, timeout) the stale cached record is
-    returned with ``error`` set, or ``TransientLookupError`` is raised when there is
-    nothing cached.  Exceptions are not cached by Streamlit, so the next rerun retries.
+    returned with ``error`` set when it has a valid name, or ``TransientLookupError``
+    is raised when there is no valid name. Exceptions are not cached by Streamlit.
     """
     normalized_ticker = str(ticker or "").strip().upper()
 
@@ -1281,51 +1356,65 @@ def _fetch_security_metadata_cached(ticker):
         cached_metadata = _empty_security_metadata(normalized_ticker)
         cached_metadata.update(cached_entry.metadata)
         cached_metadata["ticker"] = normalized_ticker
-        cached_metadata["name"] = cached_metadata.get("name") or normalized_ticker
+        cached_metadata["name"] = (
+            cached_metadata.get("name") or cached_entry.name or normalized_ticker
+        )
+        has_name = _has_resolved_security_name(cached_metadata, normalized_ticker)
         checked_at = cached_entry.metadata_last_checked_at
         if checked_at is not None:
             now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
             age = now_utc - checked_at
             refresh_interval = (
                 METADATA_ERROR_RETRY_INTERVAL
-                if cached_metadata.get("error")
+                if cached_metadata.get("error") or not has_name
                 else METADATA_REFRESH_INTERVAL
             )
             if age < refresh_interval:
-                return cached_metadata  # still fresh: no Yahoo call needed
+                if has_name:
+                    return cached_metadata  # still fresh: no Yahoo call needed
+                raise TransientLookupError(
+                    cached_metadata.get("error") or "Company name is not resolved yet.",
+                    metadata=cached_metadata,
+                )
 
     def stale_metadata_for(error):
-        """Fall back to the old cached record (flagged with the error) if there is one."""
-        if cached_metadata:
+        """Use an old cache record only when it contains a real company name."""
+        if cached_metadata and _has_resolved_security_name(cached_metadata, normalized_ticker):
             stale = cached_metadata.copy()
             stale["error"] = str(error)
             return stale
-        raise TransientLookupError(str(error))
+        failed = metadata.copy()
+        failed["name"] = normalized_ticker
+        failed["error"] = str(error)
+        raise TransientLookupError(str(error), metadata=failed)
 
     # --- Layer 3: Yahoo Finance ---------------------------------------------
     metadata = _empty_security_metadata(normalized_ticker)
+    instrument = None
+    instrument_error = None
     try:
         instrument = yf.Ticker(normalized_ticker)
     except Exception as exc:
-        if _is_transient_lookup_error(exc):
-            return stale_metadata_for(exc)
-        metadata["error"] = str(exc)
-        refresh_ticker_metadata(normalized_ticker, {"error": str(exc)})
-        return metadata
+        instrument_error = str(exc)
 
     info = {}
-    info_error = None
-    try:
-        info = instrument.info or {}
-    except Exception as exc:
-        info_error = str(exc)
-    if info_error and _is_transient_lookup_error(info_error):
-        return stale_metadata_for(info_error)
+    info_error = instrument_error
+    if instrument is not None:
+        try:
+            info = instrument.info or {}
+        except Exception as exc:
+            info_error = str(exc)
 
     # Yahoo uses different key names for stocks, funds and ETFs; try each in turn.
-    metadata["name"] = _first_present(
+    resolved_name = _first_present(
         info, ("longName", "shortName", "displayName", "name")
-    ) or normalized_ticker
+    )
+    if resolved_name and str(resolved_name).strip().casefold() == normalized_ticker.casefold():
+        resolved_name = None
+    search_error = None
+    if not resolved_name:
+        resolved_name, search_error = _lookup_yahoo_search_name(normalized_ticker)
+    metadata["name"] = str(resolved_name).strip() if resolved_name else normalized_ticker
     metadata["quote_type"] = (
         _first_present(info, ("quoteType", "quote_type")) or ""
     ).upper() or None
@@ -1348,6 +1437,32 @@ def _fetch_security_metadata_cached(ticker):
     )
     metadata["currency"] = _first_present(info, ("currency", "financialCurrency"))
 
+    if not resolved_name:
+        lookup_error = search_error or info_error or (
+            f"Yahoo Finance did not return a company name for {normalized_ticker}."
+        )
+        metadata["error"] = lookup_error
+        if cached_metadata and _has_resolved_security_name(cached_metadata, normalized_ticker):
+            return stale_metadata_for(lookup_error)
+        if _is_transient_lookup_error(lookup_error):
+            return stale_metadata_for(lookup_error)
+
+        # Save only an unresolved marker for the short error retry interval. The cache
+        # layer clears any ticker-as-name value left by an older app version.
+        refresh_ticker_metadata(
+            normalized_ticker,
+            {"name": None, "error": lookup_error},
+        )
+        raise TransientLookupError(lookup_error, metadata=metadata)
+
+    if cached_metadata:
+        for key, value in cached_metadata.items():
+            if key not in {"ticker", "name", "error"} and metadata.get(key) in (None, ""):
+                metadata[key] = value
+
+    if info_error:
+        metadata["error"] = info_error
+
     # Stocks, and funds whose info already carries category and family, are done.
     if _is_equity_quote_type(metadata["quote_type"]):
         refresh_ticker_metadata(normalized_ticker, metadata)
@@ -1360,6 +1475,8 @@ def _fetch_security_metadata_cached(ticker):
     # Funds missing category/family: ask the (slower) fund-overview endpoint.
     fund_overview_error = None
     try:
+        if instrument is None:
+            raise RuntimeError(instrument_error or "Yahoo Finance metadata is unavailable.")
         fund_overview = instrument.funds_data.fund_overview or {}
     except Exception as exc:
         fund_overview = {}
@@ -1376,8 +1493,6 @@ def _fetch_security_metadata_cached(ticker):
         error_messages = [message for message in (info_error, fund_overview_error) if message]
         if error_messages:
             combined_error = " | ".join(error_messages)
-            if _is_transient_lookup_error(combined_error):
-                return stale_metadata_for(combined_error)
             metadata["error"] = combined_error
 
     refresh_ticker_metadata(normalized_ticker, metadata)
@@ -1389,7 +1504,7 @@ def fetch_security_metadata(ticker):
     try:
         return _fetch_security_metadata_cached(ticker)
     except TransientLookupError as exc:
-        metadata = _empty_security_metadata(ticker)
+        metadata = exc.metadata or _empty_security_metadata(ticker)
         metadata["error"] = str(exc)
         return metadata
 
@@ -2621,9 +2736,8 @@ def _set_admin_feedback(level, message):
 def _render_database_admin_panel():
     """Sidebar "Database administration" panel.
 
-    Disabled (with a hint) unless an admin password is configured.  Otherwise it shows
-    a password form first and, once unlocked, the user table and the add / reset /
-    drop / copy tools.  The unlock state is kept in the session as a SHA-256 of the
+    Shows a password form first and, once unlocked, the user table and the add / reset /
+    drop / copy tools. The unlock state is kept in the session as a SHA-256 of the
     configured password, so changing the password locks everyone out again.
     """
     configured_password = _database_admin_password()
@@ -2633,14 +2747,6 @@ def _render_database_admin_panel():
         else None
     )
     with st.sidebar.expander("Database administration", expanded=False):
-        if not configured_password:
-            st.info(
-                "Set PGSTOCKS_ADMIN_PASSWORD or the admin_password Streamlit secret "
-                "to enable database administration."
-            )
-            st.session_state.pop("database_admin_auth_hash", None)
-            return
-
         authenticated_hash = st.session_state.get("database_admin_auth_hash")
         if not authenticated_hash or not hmac.compare_digest(
             authenticated_hash, configured_hash

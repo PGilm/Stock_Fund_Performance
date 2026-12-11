@@ -352,10 +352,18 @@ def load_ticker_cache_entry(symbol):
 
 
 def refresh_ticker_metadata(symbol, metadata, *, last_checked_at=None):
+    normalized_symbol = _normalize_symbol(symbol)
+    if not normalized_symbol:
+        return None
+    safe_metadata = dict(metadata or {})
+    cached_name = safe_metadata.get("name")
+    if cached_name and str(cached_name).strip().casefold() == normalized_symbol.casefold():
+        # A raw symbol is the display fallback, not a resolved company name.
+        safe_metadata["name"] = None
     return upsert_ticker_cache_entry(
-        symbol,
+        normalized_symbol,
         history_frame=None,
-        metadata=metadata,
+        metadata=safe_metadata,
         last_checked_at=last_checked_at,
     )
 
@@ -449,8 +457,8 @@ def upsert_ticker_cache_entry(
 
     if metadata_payload:
         metadata_record.metadata_json = json.dumps(metadata_payload)
-        if metadata_payload.get("name"):
-            metadata_record.name = str(metadata_payload["name"])
+        if "name" in metadata_payload:
+            metadata_record.name = str(metadata_payload["name"]) if metadata_payload["name"] else None
         metadata_record.quote_type = (metadata_payload.get("quote_type") or "") or None
         metadata_record.category = (metadata_payload.get("category") or "") or None
         metadata_record.family = (metadata_payload.get("family") or "") or None

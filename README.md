@@ -64,12 +64,16 @@ The ticker cache is shared by all users of the local app. It keeps the longest h
 
 ## Database administration
 
-Set `PGSTOCKS_ADMIN_PASSWORD` in the environment used to start Streamlit, or add an `admin_password` value to Streamlit secrets. The **Database administration** panel in the sidebar will then allow you to add and drop accounts, reset passwords, and copy a user's saved configuration to one or more other users. It also lists the guest's local configurations as a copy source, including the current guest settings. Existing destination configurations are preserved unless you select the overwrite option.
+The **Database administration** panel works without additional setup. Its default password is `Admin`; override it with `PGSTOCKS_ADMIN_PASSWORD` or an `admin_password` Streamlit secret. The panel allows you to add and drop accounts, reset passwords, and copy a user's saved configuration to one or more other users. It also lists the guest's local configurations as a copy source, including the current guest settings. Existing destination configurations are preserved unless you select the overwrite option.
+
+On Streamlit Community Cloud, set an `admin_password` secret to replace the default before sharing the app publicly.
 
 ```toml
 # .streamlit/secrets.toml
-admin_password = "choose-a-strong-password"
+admin_password = "replace-the-default-password"
 ```
+
+A new or empty installation starts with the built-in `Default` configuration and its default ticker list, so no local state file or Streamlit secret is needed to launch the dashboard.
 
 The panel displays the active users database path. User passwords are stored as salted PBKDF2 hashes; existing accounts are upgraded to the salted format when they next sign in.
 
@@ -80,3 +84,4 @@ Ticker metadata refreshes at most daily when available, and price history is che
 - If you are not signed in, the app still works as a guest using the local JSON state file.
 - The app uses `yfinance` for market prices, security metadata, and peer screening.
 - Existing saved configurations are kept per user and are not shared across accounts.
+- Community Cloud does not guarantee persistence for local files, so its SQLite databases and guest settings can be reset when the app restarts. Use an external database or storage service if account and configuration data must survive restarts.
