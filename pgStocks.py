@@ -54,7 +54,7 @@ settings state   dict with exactly the keys of ``DEFAULT_STATE``; the keys match
                  shown as a percentage in the widget ``risk_free_rate_pct``).
 store            ``{"current_state": <settings state>,
                     "saved_configurations": {name: <saved configuration>},
-                    "selected_configuration": <name or None>}``
+                    "selected_configuration": <name, system-defaults marker, or None>}``
 saved config     ``{"name", "state", "data_cache", "created_at", "updated_at"}``
 data_cache       A price snapshot stored with a saved configuration:
                  ``{"symbols", "requested_start", "requested_end", "data_start",
@@ -148,6 +148,9 @@ LEGACY_PASSWORD_ITERATIONS = 100_000
 
 # --- Saved configuration bookkeeping ---------------------------------------
 DEFAULT_CONFIG_NAME = "Default"  # created automatically for every new account
+# A built-in choice in the saved-configuration selector; it is never a saved config.
+SYSTEM_DEFAULTS_OPTION = "__pgstocks_system_defaults__"
+SYSTEM_DEFAULTS_LABEL = "<System Defaults>"
 # Pseudo identifiers the admin "copy configuration" tool uses for the guest's data.
 GUEST_ADMIN_SOURCE = "__guest_local_settings__"
 GUEST_CURRENT_CONFIG = "__current_guest_settings__"
@@ -507,17 +510,22 @@ def _build_current_state():
 def _apply_state_to_session(state, configuration_name=None):
     """Push a settings state into ``st.session_state`` so the widgets display it.
 
-    Also records which saved configuration (if any) is now "active", and pre-fills the
-    selector and the "Name for saving" box with that name.
+    Also records the active saved configuration (or the system-defaults marker), and
+    pre-fills the selector and the "Name for saving" box with its name when applicable.
     """
     normalized = _normalize_state(state)
     for key, value in normalized.items():
         st.session_state[key] = value
     # The widget works in percent, the state in fractions.
     st.session_state["risk_free_rate_pct"] = float(normalized["risk_free_rate"]) * 100
+    is_system_defaults = configuration_name == SYSTEM_DEFAULTS_OPTION
     st.session_state["active_config_name"] = configuration_name
-    st.session_state["saved_config_selector"] = configuration_name or ""
-    st.session_state["config_name_input"] = configuration_name or ""
+    st.session_state["saved_config_selector"] = (
+        SYSTEM_DEFAULTS_OPTION if is_system_defaults else configuration_name or ""
+    )
+    st.session_state["config_name_input"] = (
+        "" if is_system_defaults else configuration_name or ""
+    )
 
 
 def _build_saved_configuration(name, state, data_cache=None, existing_entry=None):
@@ -598,7 +606,10 @@ def load_state_store():
         default_entry["state"] = current_state.copy()
         saved_configurations[DEFAULT_CONFIG_NAME] = default_entry
         selected_configuration = DEFAULT_CONFIG_NAME
-    elif selected_configuration not in saved_configurations:
+    elif (
+        selected_configuration != SYSTEM_DEFAULTS_OPTION
+        and selected_configuration not in saved_configurations
+    ):
         selected_configuration = None
 
     return {
@@ -623,6 +634,8 @@ def _load_user_store(username):
     Unknown users get a default store.  A user with no configurations gets an
     in-memory "Default" one (it is written to the database on the next save).  The
     selected configuration is the user's last-used one, falling back to "Default".
+    The system-defaults marker restores the user's current state, including any edits
+    made after loading the built-in defaults.
     """
     user = User.get_or_none(User.username == str(username).strip())
     if not user:
@@ -642,7 +655,8 @@ def _load_user_store(username):
 
     selected_configuration = (
         user.last_used_config
-        if user.last_used_config in saved_configurations
+        if user.last_used_config == SYSTEM_DEFAULTS_OPTION
+        or user.last_used_config in saved_configurations
         else None
     )
 
@@ -659,7 +673,11 @@ def _load_user_store(username):
         }
         selected_configuration = DEFAULT_CONFIG_NAME
 
-    if selected_configuration:
+    if selected_configuration == SYSTEM_DEFAULTS_OPTION:
+        current_state = _normalize_state(
+            _json_loads(user.current_state) or DEFAULT_STATE.copy()
+        )
+    elif selected_configuration:
         current_state = _normalize_state(
             saved_configurations[selected_configuration]["state"]
         )
@@ -828,6 +846,8 @@ def _copy_configuration_to_users(
     destination_name = str(
         destination_config_name or source_config_display_name
     ).strip()
+    if destination_name == SYSTEM_DEFAULTS_OPTION:
+        return False, "That configuration name is reserved for the built-in selector option."
     destination_names = list(dict.fromkeys(  # de-duplicated, order preserved
         str(username).strip()
         for username in (destination_usernames or [])
@@ -2635,8 +2655,8 @@ def _build_risk_metrics_table(
 #
 #   logged_in_user, login_username, login_password, login_feedback   sign-in box
 #   loaded_store_identity       "<user or guest>:<configuration>" last copied to widgets
-#   active_config_name          saved configuration currently loaded (or None)
-#   saved_config_selector       selectbox of saved configurations
+#   active_config_name          saved configuration, system-defaults marker, or None
+#   saved_config_selector       selectbox of saved configurations and system defaults
 #   config_name_input           "Name for saving" text box
 #   pending_configuration       {"name", "state"} to apply on the next rerun
 #   config_feedback             one-shot message shown after a save/load rerun
@@ -3009,9 +3029,15 @@ def _sync_session_with_store(saved_state, saved_configurations, selected_configu
         )
 
     # 4. Repair stale values.
-    if st.session_state["active_config_name"] not in saved_configurations:
+    if (
+        st.session_state["active_config_name"] not in saved_configurations
+        and st.session_state["active_config_name"] != SYSTEM_DEFAULTS_OPTION
+    ):
         st.session_state["active_config_name"] = None
-    if st.session_state["saved_config_selector"] not in saved_configurations:
+    if (
+        st.session_state["saved_config_selector"] not in saved_configurations
+        and st.session_state["saved_config_selector"] != SYSTEM_DEFAULTS_OPTION
+    ):
         st.session_state["saved_config_selector"] = ""
     if st.session_state.get("selected_period") not in PERIOD_LABELS:
         st.session_state["selected_period"] = DEFAULT_STATE["selected_period"]
@@ -3050,11 +3076,17 @@ def _render_saved_configurations_sidebar(saved_configurations):
 
     saved_config_names = sorted(saved_configurations)
     selected_saved_name = st.sidebar.selectbox(
-        "Saved named configuration",
-        options=[""] + saved_config_names,
+        "Configuration to load",
+        options=["", SYSTEM_DEFAULTS_OPTION] + saved_config_names,
         key="saved_config_selector",
-        format_func=lambda value: value or "Current unsaved configuration",
-        help="Choose a saved configuration to load into the sidebar controls below.",
+        format_func=lambda value: (
+            "Current unsaved configuration"
+            if not value
+            else SYSTEM_DEFAULTS_LABEL
+            if value == SYSTEM_DEFAULTS_OPTION
+            else value
+        ),
+        help="Choose system defaults or a saved configuration to load below.",
     )
     selected_config_entry = (
         saved_configurations.get(selected_saved_name) if selected_saved_name else None
@@ -3079,7 +3111,9 @@ def _render_saved_configurations_sidebar(saved_configurations):
         save_new_clicked = st.button("Save As New", use_container_width=True)
     update_loaded_clicked = st.sidebar.button(
         "Update Loaded Config",
-        disabled=not st.session_state.get("active_config_name"),
+        disabled=(
+            st.session_state.get("active_config_name") not in saved_configurations
+        ),
         use_container_width=True,
         help="Overwrites the currently loaded configuration with any edits and refreshes its saved data snapshot.",
     )
@@ -3100,7 +3134,22 @@ def _handle_load_selected_click(selected_saved_name, state_store, saved_configur
     The configuration is queued in ``pending_configuration`` (applied by
     ``_sync_session_with_store`` on the rerun) and recorded as the selected one.
     """
-    if not selected_saved_name or selected_saved_name not in saved_configurations:
+    if selected_saved_name == SYSTEM_DEFAULTS_OPTION:
+        st.session_state["pending_configuration"] = {
+            "name": SYSTEM_DEFAULTS_OPTION,
+            "state": DEFAULT_STATE.copy(),
+        }
+        _persist_store(
+            state_store,
+            saved_configurations,
+            SYSTEM_DEFAULTS_OPTION,
+            current_state=DEFAULT_STATE.copy(),
+        )
+        st.session_state["config_feedback"] = {
+            "level": "success",
+            "message": f"Loaded {SYSTEM_DEFAULTS_LABEL}.",
+        }
+    elif not selected_saved_name or selected_saved_name not in saved_configurations:
         st.session_state["config_feedback"] = {
             "level": "warning",
             "message": "Select a saved configuration to load.",
@@ -3221,10 +3270,16 @@ def _render_status(
     )
 
     user_display = st.session_state.get("logged_in_user") or "guest"
-    loaded_config_display = active_config_name or "Current unsaved configuration"
+    loaded_config_display = (
+        SYSTEM_DEFAULTS_LABEL
+        if active_config_name == SYSTEM_DEFAULTS_OPTION
+        else active_config_name or "Current unsaved configuration"
+    )
     status_message = f"User: {user_display} · Configuration: {loaded_config_display}"
     if active_config_entry:
         status_message += " (modified since saving)" if config_is_dirty else " (saved)"
+    elif active_config_name == SYSTEM_DEFAULTS_OPTION:
+        status_message += " (system defaults)"
     elif active_config_name:
         # Defensive: a name without an entry (normally repaired earlier in the run).
         status_message += " (modified since saving)"
@@ -3238,6 +3293,10 @@ def _render_status(
             sidebar_status.caption(f"{status_text} | unsaved edits")
         else:
             sidebar_status.caption(f"{status_text} | synced with saved version")
+    elif active_config_name == SYSTEM_DEFAULTS_OPTION:
+        sidebar_status.caption(
+            "System defaults loaded; edits are not saved as a named configuration."
+        )
     else:
         sidebar_status.caption("Working in an unsaved configuration.")
 
@@ -3378,6 +3437,8 @@ def _handle_save_new_click(
     new_name = str(st.session_state.get("config_name_input", "")).strip()
     if not new_name:
         st.sidebar.warning("Enter a configuration name before saving.")
+    elif new_name == SYSTEM_DEFAULTS_OPTION:
+        st.sidebar.warning("That configuration name is reserved for System Defaults.")
     elif new_name in saved_configurations:
         st.sidebar.warning(
             f'"{new_name}" already exists. Load it and use Update Loaded Config, or choose a new name.'
@@ -3567,7 +3628,9 @@ def main():
     _persist_store(
         state_store,
         saved_configurations,
-        active_config_name if active_config_entry else None,
+        active_config_name
+        if active_config_entry or active_config_name == SYSTEM_DEFAULTS_OPTION
+        else None,
         current_state=current_state,
     )
 
